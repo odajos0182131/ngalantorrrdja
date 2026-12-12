@@ -6,15 +6,16 @@ PERUBAHAN v24.2 (SL langsung cut + TP berbasis fee):
   Contoh fee masuk+keluar 0.8U: TP gross 0.8+0.8 = 1.6U, bersih +0.8U.
   Nominal USDT otomatis menyesuaikan MARGIN (fee dihitung dari notional = margin x leverage),
   jadi margin lebih besar -> fee lebih besar -> TP (USDT) lebih besar. Jarak harga tetap 0.16%.
-- SL = 1x fee bolak-balik (gross) -> harga berbalik, LANGSUNG CUT, tidak di-hold.
-  Loss bersih = 2x fee (SL 0.8U + fee 0.8U = -1.6U).
+- SL = rugi KECIL saja (SL_FEE_MULT x fee bolak-balik, default 0.25x) -> harga berbalik minus dikit, LANGSUNG CUT,
+  tidak di-hold. SL TIDAK disamakan dengan TP. Setelah itu baru ditambah fee masuk+keluar.
+  Contoh fee 0.8U: SL gross 0.2U + fee 0.8U = loss bersih -1.0U.
 - FIX "SL seperti di-hold": harga posisi terbuka sekarang di-update lebih cepat:
     * mark price websocket 1 detik (MARK_PRICE_FAST = True), bukan 3 detik
     * monitor memakai price_fast(): kalau data WS lebih tua dari 1.5 detik -> ambil harga REST
 - FIX SL fill: kalau harga sudah menembus level SL (gap/telat), fill dihitung di HARGA SAAT INI
   (bukan di level SL yang sudah lewat) + slippage, jadi hasil paper tidak terlalu optimis.
 - Trailing stop dan loss time limit tetap DIHAPUS.
-- Jarak TP/SL dalam persen harga sama di semua margin: TP 0.16% | SL 0.08% (fee 0.04% per sisi).
+- Jarak TP/SL dalam persen harga sama di semua margin: TP 0.16% | SL 0.02% (fee 0.04% per sisi).
 Sisanya sama: SPAM ENTRY di koin terkuat 24 jam, MAX_POSITIONS=1, mode NORMAL/INVERTED
 (INVERTED hanya mengambil koin yang kuat di arah terkunci), warm-up 1 trade, kill switch, cooldown koin.
 Versi ini PAPER SAJA: tidak ada order ke Binance.
@@ -187,7 +188,7 @@ FEE_RATE    = 0.0004                 # taker fee per sisi (0.04%) -> cek tier ak
 FEE_RT_PCT  = FEE_RATE * 2           # fee masuk + keluar = 0.08% dari notional
 
 TP_FEE_MULT_GROSS = 2.0              # TP (gross) = 2x fee bolak-balik (0.8+0.8=1.6U) -> profit bersih = 1x fee
-SL_FEE_MULT       = 1.0              # SL (gross) = 1x fee bolak-balik  -> langsung cut, loss bersih = 2x fee
+SL_FEE_MULT       = 0.25             # SL (gross) = 0.25x fee bolak-balik (minus dikit) -> langsung cut, loss bersih = (0.25+1)x fee
 
 PAPER_SLIPPAGE_PCT = 0.0003          # slippage paper saat SL kena (0.03%), 0 = nonaktif
 LIVE_CANDLE_UPDATE = True            # True = candle berjalan ikut di-update (sinyal tidak telat 1 candle)
@@ -454,8 +455,8 @@ class DynamicRiskManager:
         """
         fee_rt = notional x FEE_RT_PCT (fee masuk + keluar, USDT)
         TP (gross) = TP_FEE_MULT_GROSS x fee_rt   -> bersih = TP gross - fee_rt = 1x fee_rt
-        SL (gross) = SL_FEE_MULT x fee_rt         -> loss bersih = SL gross + fee_rt = 2x fee_rt
-        Contoh fee_rt 0.8U: TP gross = 0.8+0.8 = 1.6U (bersih +0.8U), SL gross = 0.8U (bersih -1.6U).
+        SL (gross) = SL_FEE_MULT x fee_rt         -> loss bersih = SL gross + fee_rt = (SL_FEE_MULT+1)x fee_rt
+        Contoh fee_rt 0.8U: TP gross = 0.8+0.8 = 1.6U (bersih +0.8U), SL gross = 0.2U (bersih -1.0U) dengan SL_FEE_MULT 0.25.
         fee_rt dihitung dari notional (margin x leverage), jadi TP/SL dalam USDT ikut margin.
         ATR tidak dipakai (parameter dipertahankan agar pemanggilan lama tetap jalan).
         """
@@ -1376,7 +1377,7 @@ def live_close(sym, reason, price=None):
     _paper_close(sym, pos, reason, price)
 
 def monitor_positions():
-    """TP tetap (3x fee gross) dan SL tetap (1x fee gross).
+    """TP tetap (2x fee gross) dan SL kecil (SL_FEE_MULT x fee gross).
     SL: begitu harga menyentuh/menembus level SL -> LANGSUNG cut di harga saat itu, tidak di-hold.
     TP: begitu harga menyentuh level TP -> ambil profit di level TP."""
     for sym in list(live_positions.keys()):
@@ -1725,7 +1726,7 @@ def run_bot():
     print(f"║  2. Koin kuat 24 jam: LONG di naik >={STRONG_MOVE_PCT:.0f}% | SHORT di turun >={STRONG_MOVE_PCT:.0f}%    ║")
     print(f"║  3. Max {MAX_POSITIONS} posisi | Margin ${ORDER_USDT:.2f} | Leverage {LEVERAGE}x                     ║")
     print(f"║  4. TP = {TP_FEE_MULT_GROSS:.0f}x fee gross (bersih +{TP_FEE_MULT_GROSS-1:.0f}x fee) = {TP_FEE_MULT_GROSS*FEE_RT_PCT*100:.2f}% harga           ║")
-    print(f"║  5. SL = {SL_FEE_MULT:.0f}x fee gross, langsung CUT = {SL_FEE_MULT*FEE_RT_PCT*100:.2f}% harga (no hold)      ║")
+    print(f"║  5. SL = {SL_FEE_MULT:.2f}x fee gross, langsung CUT = {SL_FEE_MULT*FEE_RT_PCT*100:.2f}% harga (no hold)      ║")
     print("║  6. Tanpa trailing stop & tanpa loss time limit                    ║")
     line7 = "  7. Trade 1 = WARM-UP (history saja, 1 posisi), lalu tercatat" if PAPER_START_ENABLED else "  7. Warm-up NONAKTIF (semua trade langsung tercatat)"
     print(f"║{line7:<68}║")
