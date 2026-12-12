@@ -224,6 +224,8 @@ BTC_WINDOW_SEC       = 8.0
 BTC_BREAKER_COOLDOWN = 120.0
 
 # Kill Switch: loss beruntun (yang tercatat) -> ban, lalu kembali ke warm-up dulu
+# False = TIDAK ada ban loss beruntun (bot terus entry walau loss berkali-kali). True = aktifkan lagi.
+KILL_SWITCH_ENABLED = False
 CONSEC_MAX   = 3
 CONSEC_PAUSE = 3 * 3600
 
@@ -1126,6 +1128,8 @@ def _reset_mode_after_pause():
     _paper_phase = PAPER_START_ENABLED
 
 def ks_check():
+    if not KILL_SWITCH_ENABLED:
+        return False, ""
     k, now = _ks, time.time()
     if k["active"] and now >= k["resume"]: k["active"], k["consec"] = False, 0
     if k["active"]: return True, k["reason"]
@@ -1730,7 +1734,7 @@ def run_bot():
     print("║  6. Tanpa trailing stop & tanpa loss time limit                    ║")
     line7 = "  7. Trade 1 = WARM-UP (history saja, 1 posisi), lalu tercatat" if PAPER_START_ENABLED else "  7. Warm-up NONAKTIF (semua trade langsung tercatat)"
     print(f"║{line7:<68}║")
-    line9 = f"  8. Ban {CONSEC_MAX} loss beruntun: pause {CONSEC_PAUSE/3600:.0f} jam, lalu warm-up lagi"
+    line9 = (f"  8. Ban {CONSEC_MAX} loss beruntun: pause {CONSEC_PAUSE/3600:.0f} jam, lalu warm-up lagi" if KILL_SWITCH_ENABLED else "  8. Ban loss beruntun: NONAKTIF (tidak ada pause)")
     print(f"║{line9:<68}║")
     print("╚════════════════════════════════════════════════════════════════════╝")
 
