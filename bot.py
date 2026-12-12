@@ -1,21 +1,23 @@
 """
-Bot Scalping v24.0 — PAPER ENGINE (harga market real, TANPA order ke Binance)
+Bot Scalping v24.2 — PAPER ENGINE (harga market real, TANPA order ke Binance)
 ====================================================================
-PERUBAHAN v24.0 (dari v23.10):
-- EXIT BARU, TANPA TP TETAP:
-    * SL awal berbasis ATR (SL_ATR_MULT x ATR, dibatasi SL_MIN_PCT..SL_MAX_PCT dari harga entry).
-    * Setelah profit (gerak harga) mencapai 4x fee bolak-balik -> trailing AKTIF, SL dikunci di +2x fee.
-    * Setelah aktif, SL mengikuti puncak harga (hanya naik / tidak pernah turun), tidak pernah di bawah kunci 2x fee.
-    * Profit dibiarkan jalan sampai kena trailing stop. Loss time limit 1 jam tetap ada.
-- MAX_POSITIONS = 2 (spam entry, 2 posisi bersamaan). Warm-up tetap 1 posisi saja.
-- PEMILIHAN KOIN BERDASARKAN KEKUATAN 24 JAM:
-    * Universe = semua USDT perpetual dengan volume 24 jam besar (diambil saat start).
-    * LONG hanya di koin yang naik kuat (>= STRONG_MOVE_PCT) dan harga dekat high 24 jam.
-    * SHORT hanya di koin yang turun kuat (<= -STRONG_MOVE_PCT) dan harga dekat low 24 jam.
-- Mode NORMAL / INVERTED, warm-up, kill switch, same-side guard: TETAP seperti sebelumnya.
-- PERBAIKAN (bisa dimatikan lewat flag): candle berjalan ikut di-update (sinyal tidak telat 1 candle),
-  slippage paper di SL, learning hanya dicatat kalau arah eksekusi = arah sinyal.
-- Versi ini PAPER SAJA: kode order real ke Binance dihapus. Tidak ada order apa pun.
+PERUBAHAN v24.2 (SL langsung cut + TP berbasis fee):
+- TP = fee bolak-balik (masuk+keluar) ditambah 1x fee lagi = 2x fee bolak-balik (gross) -> profit BERSIH = 1x fee.
+  Contoh fee masuk+keluar 0.8U: TP gross 0.8+0.8 = 1.6U, bersih +0.8U.
+  Nominal USDT otomatis menyesuaikan MARGIN (fee dihitung dari notional = margin x leverage),
+  jadi margin lebih besar -> fee lebih besar -> TP (USDT) lebih besar. Jarak harga tetap 0.16%.
+- SL = 1x fee bolak-balik (gross) -> harga berbalik, LANGSUNG CUT, tidak di-hold.
+  Loss bersih = 2x fee (SL 0.8U + fee 0.8U = -1.6U).
+- FIX "SL seperti di-hold": harga posisi terbuka sekarang di-update lebih cepat:
+    * mark price websocket 1 detik (MARK_PRICE_FAST = True), bukan 3 detik
+    * monitor memakai price_fast(): kalau data WS lebih tua dari 1.5 detik -> ambil harga REST
+- FIX SL fill: kalau harga sudah menembus level SL (gap/telat), fill dihitung di HARGA SAAT INI
+  (bukan di level SL yang sudah lewat) + slippage, jadi hasil paper tidak terlalu optimis.
+- Trailing stop dan loss time limit tetap DIHAPUS.
+- Jarak TP/SL dalam persen harga sama di semua margin: TP 0.16% | SL 0.08% (fee 0.04% per sisi).
+Sisanya sama: SPAM ENTRY di koin terkuat 24 jam, MAX_POSITIONS=1, mode NORMAL/INVERTED
+(INVERTED hanya mengambil koin yang kuat di arah terkunci), warm-up 1 trade, kill switch, cooldown koin.
+Versi ini PAPER SAJA: tidak ada order ke Binance.
 """
 
 import sys
@@ -67,7 +69,7 @@ else:
 WS_MAX_QUEUE_SIZE = 2000
 DEPTH_SOCKET_CHUNK = 8
 KLINE_SOCKET_CHUNK = 50
-MARK_PRICE_FAST = False
+MARK_PRICE_FAST = True          # v24.2: True = update harga tiap 1 detik (False = 3 detik, bikin SL telat)
 
 WITA_TZ = timezone(timedelta(hours=8))
 
@@ -171,7 +173,7 @@ REST_RETRIES = 2
 MIN_SCORE             = 58
 SAME_SIDE_EXTRA_SCORE = 12
 
-# ── PEMILIHAN KOIN BERDASARKAN KEKUATAN 24 JAM (v24.0) ─────────────────────
+# ── PEMILIHAN KOIN BERDASARKAN KEKUATAN 24 JAM ─────────────────────────────
 UNIVERSE_MAX       = 100             # maksimal koin yang dipantau (diurutkan volume 24 jam saat start)
 MIN_QUOTE_VOL_USDT = 50_000_000      # volume 24 jam minimal (USDT) supaya koin masuk universe
 STRONG_MOVE_PCT    = 5.0             # |perubahan 24 jam| minimal (%). Naikkan ke 10-15 kalau mau lebih selektif
@@ -180,28 +182,19 @@ RANGE_POS_SHORT    = 0.30            # SHORT: harga harus <= 30% dari range low-
 TOP_N_STRONG       = 15              # maksimal koin terkuat per sisi yang di-scan
 EXCLUDE_SYMBOLS    = {"USDCUSDT", "BUSDUSDT", "TUSDUSDT", "FDUSDUSDT", "USDPUSDT"}
 
-# ── EXIT v24.0: TANPA TP TETAP, TRAILING BERBASIS KELIPATAN FEE ────────────
-FEE_RATE    = 0.0004                 # taker fee per sisi (0.04%)
-FEE_RT_PCT  = FEE_RATE * 2           # fee bolak-balik = 0.08% dari notional (= dari harga)
+# ── EXIT v24.2: TP & SL TETAP BERBASIS FEE (tanpa trailing, SL langsung cut) ─
+FEE_RATE    = 0.0004                 # taker fee per sisi (0.04%) -> cek tier akun, VIP0 biasanya 0.05%
+FEE_RT_PCT  = FEE_RATE * 2           # fee masuk + keluar = 0.08% dari notional
 
-SL_ATR_MULT = 1.0                    # SL awal = 1.0 x ATR (% dari harga entry)
-SL_MIN_PCT  = 0.0030                 # batas bawah SL awal 0.30%
-SL_MAX_PCT  = 0.0080                 # batas atas SL awal 0.80%
+TP_FEE_MULT_GROSS = 2.0              # TP (gross) = 2x fee bolak-balik (0.8+0.8=1.6U) -> profit bersih = 1x fee
+SL_FEE_MULT       = 1.0              # SL (gross) = 1x fee bolak-balik  -> langsung cut, loss bersih = 2x fee
 
-TRAIL_ACTIVATE_FEE_MULT = 4.0        # trailing aktif saat profit (gerak harga) >= 4x fee  (0.32%)
-TRAIL_LOCK_FEE_MULT     = 2.0        # begitu aktif, SL dikunci di +2x fee                 (0.16%)
-TRAIL_GAP_FEE_MULT      = 2.0        # jarak SL dari puncak = 2x fee (= selisih 4x - 2x)
-TRAIL_GAP_ATR_MULT      = 0.0        # 0 = nonaktif. Isi mis. 0.5 supaya jarak trailing = max(2x fee, 0.5 x ATR)
-
-PAPER_SLIPPAGE_PCT = 0.0003          # slippage paper saat SL / TRAIL_SL kena (0.03%), 0 = nonaktif
+PAPER_SLIPPAGE_PCT = 0.0003          # slippage paper saat SL kena (0.03%), 0 = nonaktif
 LIVE_CANDLE_UPDATE = True            # True = candle berjalan ikut di-update (sinyal tidak telat 1 candle)
 KLINE_LIVE_UPD_SEC = 5.0             # minimal jeda update candle berjalan per simbol (detik)
 LEARN_ONLY_ORIG_SIDE = True          # True = learning hanya dicatat kalau arah eksekusi = arah sinyal
 
 COIN_COOLDOWN_SEC = 900              # 15 menit cooldown setelah exit per koin
-
-# ── LOSS TIME LIMIT ────────────────────────────────────────────────────────
-MAX_LOSS_HOLD_SECONDS = 3600         # 1 jam
 
 # ── TARGET MINGGUAN (NAIK OTOMATIS MENGIKUTI MARGIN) ───────────────────────
 BASE_MARGIN_USDT        = 3.0
@@ -452,43 +445,44 @@ class AbsorptionDetector:
         return bull_absorb, bear_absorb, " ".join(details)
 
 # ═══════════════════════════════════════════════════════════════════════════
-#  RISK MANAGEMENT v24.0 — SL ATR + TRAILING BERBASIS KELIPATAN FEE (TANPA TP)
+#  RISK MANAGEMENT v24.2 — TP & SL TETAP BERBASIS KELIPATAN FEE
 # ═══════════════════════════════════════════════════════════════════════════
 
 class DynamicRiskManager:
     @staticmethod
-    def calculate_levels(entry_price: float, execution_side: str, atr: float, quantity: float = None) -> Dict[str, float]:
+    def calculate_levels(entry_price: float, execution_side: str, atr: float = 0.0, quantity: float = None) -> Dict[str, float]:
         """
-        SL awal  = entry -/+ clamp(SL_ATR_MULT x ATR%, SL_MIN_PCT, SL_MAX_PCT)
-        act      = harga di mana trailing aktif  (profit gerak harga = TRAIL_ACTIVATE_FEE_MULT x fee bolak-balik)
-        lock     = level SL saat trailing aktif  (profit gerak harga = TRAIL_LOCK_FEE_MULT x fee bolak-balik)
-        Tidak ada TP.
+        fee_rt = notional x FEE_RT_PCT (fee masuk + keluar, USDT)
+        TP (gross) = TP_FEE_MULT_GROSS x fee_rt   -> bersih = TP gross - fee_rt = 1x fee_rt
+        SL (gross) = SL_FEE_MULT x fee_rt         -> loss bersih = SL gross + fee_rt = 2x fee_rt
+        Contoh fee_rt 0.8U: TP gross = 0.8+0.8 = 1.6U (bersih +0.8U), SL gross = 0.8U (bersih -1.6U).
+        fee_rt dihitung dari notional (margin x leverage), jadi TP/SL dalam USDT ikut margin.
+        ATR tidak dipakai (parameter dipertahankan agar pemanggilan lama tetap jalan).
         """
-        atr_pct = (atr / entry_price) if entry_price > 0 else 0.0
-        sl_pct = min(max(SL_ATR_MULT * atr_pct, SL_MIN_PCT), SL_MAX_PCT)
-        act_pct = TRAIL_ACTIVATE_FEE_MULT * FEE_RT_PCT
-        lock_pct = TRAIL_LOCK_FEE_MULT * FEE_RT_PCT
-
         if quantity and quantity > 0 and entry_price > 0:
             notional = quantity * entry_price
         else:
             notional = ORDER_USDT * LEVERAGE
 
+        fee_rt = notional * FEE_RT_PCT
+        tp_gross = TP_FEE_MULT_GROSS * fee_rt
+        sl_gross = SL_FEE_MULT * fee_rt
+        tp_pct = tp_gross / notional
+        sl_pct = sl_gross / notional
+
         if execution_side == "LONG":
+            tp_price = entry_price * (1 + tp_pct)
             sl_price = entry_price * (1 - sl_pct)
-            act_price = entry_price * (1 + act_pct)
-            lock_price = entry_price * (1 + lock_pct)
         else:
+            tp_price = entry_price * (1 - tp_pct)
             sl_price = entry_price * (1 + sl_pct)
-            act_price = entry_price * (1 - act_pct)
-            lock_price = entry_price * (1 - lock_pct)
 
         return {
-            "sl_pct": sl_pct, "sl_price": sl_price,
-            "act_price": act_price, "lock_price": lock_price,
-            "sl_usdt": sl_pct * notional + notional * FEE_RT_PCT,    # estimasi loss NET kalau kena SL awal
-            "act_usdt": act_pct * notional, "lock_usdt": lock_pct * notional,
-            "atr_pct": atr_pct
+            "tp_pct": tp_pct, "sl_pct": sl_pct,
+            "tp_price": tp_price, "sl_price": sl_price,
+            "tp_gross": tp_gross, "sl_gross": sl_gross, "fee_usdt": fee_rt,
+            "tp_usdt": tp_gross - fee_rt,        # estimasi profit NET saat TP
+            "sl_usdt": sl_gross + fee_rt,        # estimasi loss NET saat SL
         }
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -734,7 +728,8 @@ _ws_ticker_cache = {}
 _ws_ticker_ts    = 0
 _ws_last_msg_ts  = time.time()
 WS_STALE_SEC     = 30
-MARKPRICE_FRESH_SEC = 10
+MARKPRICE_FRESH_SEC = 3          # v24.2: data harga WS dianggap basi setelah 3 detik (sebelumnya 10)
+MONITOR_PRICE_MAX_AGE = 1.5      # v24.2: monitor posisi hanya pakai harga WS yang umurnya <= 1.5 detik
 
 _strong_long  = set()   # koin yang sedang KUAT NAIK (kandidat LONG)
 _strong_short = set()   # koin yang sedang KUAT TURUN (kandidat SHORT)
@@ -744,7 +739,7 @@ _ks    = {"active": False, "reason": "", "resume": 0, "consec": 0, "daily": 0.0,
 _stats = {
     "trades": 0, "wins": 0, "losses": 0, "pnl": 0.0, "best": 0.0, "worst": 0.0, "ath_pnl": 0.0,
     "atl_pnl": 0.0,
-    "hard_sl": 0, "time_limit_exit": 0, "trail_exit": 0, "regime_block": 0,
+    "hard_sl": 0, "tp_exit": 0, "regime_block": 0,
     "wall_veto": 0, "btc_breaker_veto": 0, "spoof_veto": 0, "absorb_entries": 0,
     "low_vol_veto": 0, "same_side_veto": 0, "weak_side_veto": 0,
     "hist": deque(maxlen=200), "start": time.time(),
@@ -890,6 +885,32 @@ def price_live(symbol: str) -> float:
         _log_err(f"price_live_{symbol}", e)
         return 0.0
 
+def price_fast(symbol: str) -> float:
+    """v24.2: harga TERBARU untuk monitor TP/SL posisi terbuka.
+    Pakai WS kalau umurnya <= MONITOR_PRICE_MAX_AGE; kalau lebih tua, ambil REST (cache maks 0.3 detik)
+    supaya SL tidak telat karena data harga basi."""
+    now = time.time()
+    cached = _ws_mark_price.get(symbol)
+    if cached:
+        px, ts = cached
+        if px > 0 and (now - ts) <= MONITOR_PRICE_MAX_AGE:
+            return px
+
+    old = _rest_price_cache.get(symbol)
+    if old and (now - old[1]) < 0.3:
+        return old[0]
+
+    try:
+        px = float(_rest_call(f"price_fast_{symbol}", client.futures_symbol_ticker, symbol=symbol)["price"])
+        _rest_price_cache[symbol] = (px, time.time())
+        return px
+    except Exception as e:
+        _log_err(f"price_fast_{symbol}", e)
+        # fallback terakhir: harga WS apa adanya (walau agak tua) daripada tidak memantau sama sekali
+        if cached and cached[0] > 0:
+            return cached[0]
+        return 0.0
+
 def tickers_all():
     global _ticker_cache, _ticker_ts
     now = time.time()
@@ -914,7 +935,7 @@ def tickers_all():
     return _ticker_cache
 
 # ═══════════════════════════════════════════════════════════════════════════
-#  PEMILIHAN KOIN KUAT (v24.0)
+#  PEMILIHAN KOIN KUAT
 # ═══════════════════════════════════════════════════════════════════════════
 
 def strong_pools(syms: List[str]) -> Tuple[List[str], List[str]]:
@@ -1128,7 +1149,7 @@ def ks_upd(pnl):
 
 def _paper_open(orig_direction, score, sigs, price, atr, regime, bias, sym, execution_side, entry_mode, warmup):
     """Buka posisi PAPER. Slot sudah di-reserve oleh live_open (live_positions[sym] = {"_r": True})."""
-    px_now = price_live(sym)
+    px_now = price_fast(sym)
     if px_now > 0: price = px_now
 
     try:
@@ -1154,18 +1175,16 @@ def _paper_open(orig_direction, score, sigs, price, atr, regime, bias, sym, exec
         "atr": atr,
         "regime": regime,
         "bias": bias,
+        "tp_pct": risk["tp_pct"],
         "sl_pct": risk["sl_pct"],
-        "sl_price": risk["sl_price"],        # SL awal; naik/turun mengikuti trailing setelah aktif
-        "sl_init": risk["sl_price"],
-        "act_price": risk["act_price"],
-        "lock_price": risk["lock_price"],
-        "sl_usdt": risk["sl_usdt"],
-        "peak_price": price,                 # harga paling menguntungkan sejak entry
+        "tp_price": risk["tp_price"],
+        "sl_price": risk["sl_price"],
+        "tp_usdt": risk["tp_usdt"],          # estimasi profit NET saat TP
+        "sl_usdt": risk["sl_usdt"],          # estimasi loss NET saat SL
+        "peak_price": price,
         "mode": "PAPER" if warmup else entry_mode,
         "order_id": None,
         "entry_fee": None,
-        "loss_since": None,
-        "trailed": False,                    # True setelah trailing aktif (profit >= 4x fee)
         "paper": True,
         "warmup": warmup,
     }
@@ -1177,8 +1196,8 @@ def _paper_open(orig_direction, score, sigs, price, atr, regime, bias, sym, exec
     tag = "WARM-UP, tidak masuk statistik" if warmup else f"TERCATAT statistik | Mode:{entry_mode}"
     print(
         f"\n  📝{d} [PAPER ENTRY] {sym} EXEC:{execution_side} (Signal:{orig_direction}) @{price:.6g} | "
-        f"QTY:{q_val:.8g} | SL:-{risk['sl_pct']*100:.2f}% (~-{risk['sl_usdt']:.2f}U) @{risk['sl_price']:.6g} | "
-        f"Trail aktif @{risk['act_price']:.6g} (+{risk['act_usdt']:.2f}U) → SL kunci @{risk['lock_price']:.6g} | "
+        f"QTY:{q_val:.8g} | TP:+{risk['tp_usdt']:.2f}U net ({risk['tp_pct']*100:.2f}%) @{risk['tp_price']:.6g} | "
+        f"SL:-{risk['sl_usdt']:.2f}U net ({risk['sl_pct']*100:.2f}%) @{risk['sl_price']:.6g} | Fee RT:{risk['fee_usdt']:.2f}U | "
         f"In:{pos['open_time_wita']} WITA | ({tag} | TIDAK ada order ke Binance)"
     )
 
@@ -1196,11 +1215,15 @@ def _paper_close(sym, pos, reason, price=None):
     warmup = pos.get("warmup", False)
     entry_mode = pos.get("mode", "NORMAL")
 
-    # SL / TRAIL_SL: simulasi fill di harga trigger + slippage (selalu merugikan). Exit lain: harga live.
-    if reason in ("SL", "TRAIL_SL") and price is not None and price > 0:
+    # SL: langsung cut. Fill di HARGA SAAT INI (yang sudah menembus SL) + slippage (selalu merugikan).
+    #     Kalau harga masih tepat di level SL, fill = level SL + slippage.
+    # TP: fill di level TP. Exit lain: harga live.
+    if reason == "SL" and price is not None and price > 0:
         px = price * (1 - PAPER_SLIPPAGE_PCT) if side == "LONG" else price * (1 + PAPER_SLIPPAGE_PCT)
+    elif reason == "TP" and price is not None and price > 0:
+        px = price
     else:
-        px = price_live(sym)
+        px = price_fast(sym)
         if px <= 0:
             px = price if (price is not None and price > 0) else entry
 
@@ -1292,8 +1315,7 @@ def _paper_close(sym, pos, reason, price=None):
             if pnl < _stats["worst"]: _stats["worst"] = pnl
 
         if reason == "SL": _stats["hard_sl"] += 1
-        elif reason == "LOSS_TIMEOUT": _stats["time_limit_exit"] += 1
-        elif reason == "TRAIL_SL": _stats["trail_exit"] += 1
+        elif reason == "TP": _stats["tp_exit"] += 1
 
     trade_log.append({
         "sym": sym, "side": side, "entry": round(entry, 7),
@@ -1354,61 +1376,24 @@ def live_close(sym, reason, price=None):
     _paper_close(sym, pos, reason, price)
 
 def monitor_positions():
-    """SL awal -> trailing aktif di 4x fee (SL kunci +2x fee) -> SL mengikuti puncak. TANPA TP.
-    Plus LOSS TIME LIMIT. Berlaku untuk semua posisi paper (maksimal MAX_POSITIONS)."""
+    """TP tetap (3x fee gross) dan SL tetap (1x fee gross).
+    SL: begitu harga menyentuh/menembus level SL -> LANGSUNG cut di harga saat itu, tidak di-hold.
+    TP: begitu harga menyentuh level TP -> ambil profit di level TP."""
     for sym in list(live_positions.keys()):
         pos = live_positions.get(sym)
         if pos is None or pos.get("_r") or pos.get("_closing"): continue
 
-        px = price_live(sym)
+        px = price_fast(sym)
         if px == 0: continue
 
-        side, entry = pos["side"], pos["entry"]
-        sl_px = pos["sl_price"]
-        sl_reason = "TRAIL_SL" if pos.get("trailed") else "SL"
+        side, tp_px, sl_px = pos["side"], pos["tp_price"], pos["sl_price"]
 
-        # 1) Cek SL dulu dengan level SL yang berlaku saat ini
         if side == "LONG":
-            if px <= sl_px: live_close(sym, sl_reason, sl_px); continue
-            if px > pos["peak_price"]: pos["peak_price"] = px
+            if px <= sl_px: live_close(sym, "SL", min(px, sl_px)); continue
+            if px >= tp_px: live_close(sym, "TP", tp_px); continue
         else:
-            if px >= sl_px: live_close(sym, sl_reason, sl_px); continue
-            if px < pos["peak_price"]: pos["peak_price"] = px
-
-        # 2) Trailing: aktif saat puncak profit >= 4x fee, SL dikunci +2x fee lalu mengikuti puncak
-        peak = pos["peak_price"]
-        move = (peak - entry) / entry if side == "LONG" else (entry - peak) / entry
-        if move >= TRAIL_ACTIVATE_FEE_MULT * FEE_RT_PCT:
-            lock_px = pos["lock_price"]
-            atr_pct = (pos.get("atr", 0.0) / entry) if entry > 0 else 0.0
-            gap_pct = max(TRAIL_GAP_FEE_MULT * FEE_RT_PCT, TRAIL_GAP_ATR_MULT * atr_pct)
-
-            if side == "LONG":
-                cand = max(lock_px, peak * (1 - gap_pct))
-                better = cand > pos["sl_price"]
-            else:
-                cand = min(lock_px, peak * (1 + gap_pct))
-                better = cand < pos["sl_price"]
-
-            if not pos.get("trailed"):
-                pos["trailed"] = True
-                print(f"  🔒 [TRAILING AKTIF] {sym} {side} profit >= {TRAIL_ACTIVATE_FEE_MULT:.0f}x fee ({move*100:.3f}%) — SL dikunci ke {cand:.6g} (+{TRAIL_LOCK_FEE_MULT:.0f}x fee), lalu mengikuti puncak")
-                pos["sl_price"] = cand
-            elif better:
-                pos["sl_price"] = cand
-
-        # 3) LOSS TIME LIMIT
-        in_loss = (px < entry) if side == "LONG" else (px > entry)
-        now = time.time()
-
-        if in_loss:
-            if pos.get("loss_since") is None:
-                pos["loss_since"] = now
-            elif now - pos["loss_since"] >= MAX_LOSS_HOLD_SECONDS:
-                live_close(sym, "LOSS_TIMEOUT", px)
-                continue
-        else:
-            pos["loss_since"] = None
+            if px >= sl_px: live_close(sym, "SL", max(px, sl_px)); continue
+            if px <= tp_px: live_close(sym, "TP", tp_px); continue
 
 # ═══════════════════════════════════════════════════════════════════════════
 #  SCANNER THREAD & STRICT FILTERS
@@ -1517,8 +1502,8 @@ def print_inline():
     forced_str = f"({_inverted_forced_side})" if _inverted_forced_side else ""
     failed_str = f"| SameSideLock:{_last_failed_execution_side}" if _last_failed_execution_side else ""
     acc_mode = _acc_mode_label()
-    print(f"        ┌ [ENGINE v24.0 ({acc_mode}) - MODE: {mode_str}{forced_str}] {n}T WR:{wr:.0f}% W:{_stats['wins']} L:{_stats['losses']} PnL:{pnl:+.4f}U {failed_str}")
-    print(f"        └ SL:{_stats['hard_sl']} TrailSL:{_stats['trail_exit']} LossTO:{_stats['time_limit_exit']} | VolVeto:{_stats['low_vol_veto']} | WeakSideVeto:{_stats['weak_side_veto']} | SameSideVeto:{_stats['same_side_veto']} | Weekly:{_weekly_pnl:+.4f}U/${weekly_target_usdt():.2f}U")
+    print(f"        ┌ [ENGINE v24.2 ({acc_mode}) - MODE: {mode_str}{forced_str}] {n}T WR:{wr:.0f}% W:{_stats['wins']} L:{_stats['losses']} PnL:{pnl:+.4f}U {failed_str}")
+    print(f"        └ TP:{_stats['tp_exit']} SL:{_stats['hard_sl']} | VolVeto:{_stats['low_vol_veto']} | WeakSideVeto:{_stats['weak_side_veto']} | SameSideVeto:{_stats['same_side_veto']} | Weekly:{_weekly_pnl:+.4f}U/${weekly_target_usdt():.2f}U")
 
 def print_full():
     n = _stats["wins"] + _stats["losses"]
@@ -1536,10 +1521,12 @@ def print_full():
     print(f"\n  {'─'*72}")
     print(f"    🔔 INSTITUTIONAL SCALPING DASHBOARD ({acc_mode} | MODE: {mode_str}{forced_str}){failed_str} [{now_wita}]")
     print(f"    🎯 {n}T WR:{wr:.0f}% W:{_stats['wins']} L:{_stats['losses']} | Avg Win:{avg_w:+.4f}U Avg Loss:{avg_l:+.4f}U (200 trade terakhir)")
-    print(f"    💰 Margin:${ORDER_USDT:.2f} | MaxPos:{MAX_POSITIONS} | SL awal:{SL_ATR_MULT:.1f}xATR ({SL_MIN_PCT*100:.2f}-{SL_MAX_PCT*100:.2f}%) | Trail aktif:{TRAIL_ACTIVATE_FEE_MULT:.0f}x fee -> SL kunci +{TRAIL_LOCK_FEE_MULT:.0f}x fee | NO TP | LossTimeLimit:{MAX_LOSS_HOLD_SECONDS/60:.0f}m")
+    _lv = DynamicRiskManager.calculate_levels(1.0, "LONG", 0.0, quantity=(ORDER_USDT * LEVERAGE))
+    tp_u, sl_u = _lv["tp_usdt"], _lv["sl_usdt"]
+    print(f"    💰 Margin:${ORDER_USDT:.2f} | MaxPos:{MAX_POSITIONS} | TP:+{tp_u:.2f}U net ({TP_FEE_MULT_GROSS*FEE_RT_PCT*100:.2f}%) | SL:-{sl_u:.2f}U net ({SL_FEE_MULT*FEE_RT_PCT*100:.2f}%) | SL langsung cut, no trailing, no hold")
     print(f"    PnL Net:{pnl:+.5f}U | Weekly PnL:{_weekly_pnl:+.5f}U / Target:${weekly_target_usdt():.2f}U | ATH PnL:{_stats['ath_pnl']:+.5f}U | ATL PnL (Minus Terbesar):{_stats['atl_pnl']:+.5f}U")
     print(f"    🏆 Best Win:{_stats['best']:+.5f}U | 💥 Worst Loss:{_stats['worst']:+.5f}U")
-    print(f"    📈 Exit: SL:{_stats['hard_sl']} | TrailSL:{_stats['trail_exit']} | LossTimeout:{_stats['time_limit_exit']} | VolVeto:{_stats['low_vol_veto']} | WeakSideVeto:{_stats['weak_side_veto']} | SameSideVeto:{_stats['same_side_veto']}")
+    print(f"    📈 Exit: TP:{_stats['tp_exit']} | SL:{_stats['hard_sl']} | VolVeto:{_stats['low_vol_veto']} | WeakSideVeto:{_stats['weak_side_veto']} | SameSideVeto:{_stats['same_side_veto']}")
     print(f"    🔥 Koin kuat LONG ({len(_strong_long)}): {', '.join(sorted(_strong_long)[:8]) or '-'}")
     print(f"    🧊 Koin kuat SHORT ({len(_strong_short)}): {', '.join(sorted(_strong_short)[:8]) or '-'}")
 
@@ -1732,14 +1719,14 @@ def build_universe(info) -> List[str]:
 def run_bot():
     acc_type_str = "PAPER (TANPA ORDER KE BINANCE)"
     print("╔════════════════════════════════════════════════════════════════════╗")
-    print(f"║  💎 BOT SCALPING v24.0 — PAPER ENGINE (HARGA MARKET REAL)          ║")
+    print(f"║  💎 BOT SCALPING v24.2 — PAPER ENGINE (HARGA MARKET REAL)          ║")
     print(f"║  MODE: {acc_type_str:<56} ║")
     print("║  1. Mode NORMAL / INVERTED tetap (Inverted Lock Engine)            ║")
     print(f"║  2. Koin kuat 24 jam: LONG di naik >={STRONG_MOVE_PCT:.0f}% | SHORT di turun >={STRONG_MOVE_PCT:.0f}%    ║")
     print(f"║  3. Max {MAX_POSITIONS} posisi | Margin ${ORDER_USDT:.2f} | Leverage {LEVERAGE}x                     ║")
-    print(f"║  4. TANPA TP. SL awal {SL_ATR_MULT:.1f}xATR ({SL_MIN_PCT*100:.2f}-{SL_MAX_PCT*100:.2f}%)                         ║")
-    print(f"║  5. Profit >= {TRAIL_ACTIVATE_FEE_MULT:.0f}x fee -> trailing aktif, SL kunci +{TRAIL_LOCK_FEE_MULT:.0f}x fee        ║")
-    print(f"║  6. Loss Time Limit: cut kalau minus terus {MAX_LOSS_HOLD_SECONDS/60:.0f} menit             ║")
+    print(f"║  4. TP = {TP_FEE_MULT_GROSS:.0f}x fee gross (bersih +{TP_FEE_MULT_GROSS-1:.0f}x fee) = {TP_FEE_MULT_GROSS*FEE_RT_PCT*100:.2f}% harga           ║")
+    print(f"║  5. SL = {SL_FEE_MULT:.0f}x fee gross, langsung CUT = {SL_FEE_MULT*FEE_RT_PCT*100:.2f}% harga (no hold)      ║")
+    print("║  6. Tanpa trailing stop & tanpa loss time limit                    ║")
     line7 = "  7. Trade 1 = WARM-UP (history saja, 1 posisi), lalu tercatat" if PAPER_START_ENABLED else "  7. Warm-up NONAKTIF (semua trade langsung tercatat)"
     print(f"║{line7:<68}║")
     line9 = f"  8. Ban {CONSEC_MAX} loss beruntun: pause {CONSEC_PAUSE/3600:.0f} jam, lalu warm-up lagi"
