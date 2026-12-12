@@ -129,12 +129,18 @@ def t_time_sync():
 
 LEVERAGE      = 20
 ORDER_USDT    = 51.0     # MARGIN per trade
-MAX_POSITIONS = 2        # v24.0: spam entry, maksimal 2 posisi bersamaan
+MAX_POSITIONS = 1        # 1 posisi dulu
 
 # True  = 2 posisi boleh searah (mis. 2 LONG).
 # False = posisi baru harus beda arah dari posisi yang sedang terbuka (mengurangi risiko korelasi,
 #         tapi saat mode INVERTED arah terkunci sehingga slot kedua akan menunggu).
 ALLOW_SAME_SIDE_POSITIONS = True
+
+# True = SPAM ENTRY: begitu slot kosong, langsung entry di koin terkuat (arah mengikuti sisi kekuatan 24 jam).
+#        Filter volume/ADX/ATR, skor minimum, same-side guard, BTC breaker, wall & spoof TIDAK dipakai sebagai syarat entry.
+#        Mode NORMAL/INVERTED, warm-up, cooldown koin, dan kill switch tetap jalan.
+# False = perilaku lama (semua filter sinyal aktif).
+SPAM_ENTRY_MODE = True
 
 # ── PAPER WARM-UP ──────────────────────────────────────────────────────────
 # True = saat start (dan setelah ban kill switch), trade pertama = WARM-UP (TIDAK masuk statistik).
@@ -916,7 +922,7 @@ def strong_pools(syms: List[str]) -> Tuple[List[str], List[str]]:
     LONG : naik >= STRONG_MOVE_PCT dalam 24 jam, volume besar, harga dekat HIGH 24 jam.
     SHORT: turun >= STRONG_MOVE_PCT dalam 24 jam, volume besar, harga dekat LOW 24 jam."""
     tk = tickers_all()
-    longs, shorts = [], []
+    longs, shorts, loose = [], [], []
     for s in syms:
         d = tk.get(s)
         if not d or d.get("vol", 0.0) < MIN_QUOTE_VOL_USDT:
@@ -926,10 +932,15 @@ def strong_pools(syms: List[str]) -> Tuple[List[str], List[str]]:
             continue
         pos_in_range = (last - lo) / (hi - lo)
         pct = d.get("pct", 0.0)
+        loose.append((s, pct, pos_in_range))
         if pct >= STRONG_MOVE_PCT and pos_in_range >= RANGE_POS_LONG:
             longs.append((s, pct))
         elif pct <= -STRONG_MOVE_PCT and pos_in_range <= RANGE_POS_SHORT:
             shorts.append((s, -pct))
+    if SPAM_ENTRY_MODE and not longs and not shorts:
+        # Tidak ada yang lolos ambang: pakai yang terkuat saja supaya bot tidak berhenti entry
+        longs = [(s, p) for s, p, r in loose if p > 0 and r >= 0.5]
+        shorts = [(s, -p) for s, p, r in loose if p < 0 and r <= 0.5]
     longs.sort(key=lambda x: x[1], reverse=True)
     shorts.sort(key=lambda x: x[1], reverse=True)
     return [s for s, _ in longs[:TOP_N_STRONG]], [s for s, _ in shorts[:TOP_N_STRONG]]
@@ -947,6 +958,40 @@ def get_scan_candidates(syms: List[str]) -> List[str]:
         if i < len(sp): merged.append(sp[i])
     cand = [s for s in dict.fromkeys(merged) if s not in busy and now >= _coin_cooldown.get(s, 0)]
     return cand[:BATCH_SIZE]
+
+def pick_best_entry(syms: List[str]):
+    """SPAM ENTRY: ambil koin terkuat (|perubahan 24 jam| terbesar, LONG & SHORT digabung) yang tidak
+    sedang cooldown / terpakai, lalu langsung kembalikan data entry. Tanpa filter sinyal."""
+    global _strong_long, _strong_short
+    lp, sp = strong_pools(syms)
+    _strong_long, _strong_short = set(lp), set(sp)
+    tk = tickers_all()
+    cands = [(s, "LONG", tk[s]["pct"]) for s in lp if s in tk] + [(s, "SHORT", -tk[s]["pct"]) for s in sp if s in tk]
+    cands.sort(key=lambda x: x[2], reverse=True)
+    now = time.time()
+    with _lock:
+        busy = set(live_positions.keys())
+    for sym, side, _ in cands:
+        if sym in busy or now < _coin_cooldown.get(sym, 0):
+            continue
+        df = ohlcv(sym, Client.KLINE_INTERVAL_5MINUTE, 100)
+        if df is None or len(df) < 55:
+            continue
+        df_ta = run_ta(df.copy())
+        atr_val = df_ta["atr"].iloc[-2]
+        if np.isnan(atr_val) or atr_val <= 0:
+            continue
+        px_live = price_live(sym)
+        if px_live <= 0:
+            continue
+        try:
+            regime, _, bias = MarketRegime.detect(df_ta)
+            score, sigs = scorer._score_long(df_ta, sym) if side == "LONG" else scorer._score_short(df_ta, sym)
+        except Exception:
+            regime, bias, score, sigs = "UNKNOWN", 0.0, 0, []
+        risk_profile = DynamicRiskManager.calculate_levels(px_live, side, atr_val)
+        return (sym, side, score, sigs, px_live, atr_val, regime, bias, risk_profile)
+    return None
 
 # ═══════════════════════════════════════════════════════════════════════════
 #  INDIKATOR & KLINE
@@ -1511,6 +1556,19 @@ def _open_from_results(res, slots):
         sym, od, sc, sg, px, atr, regime, bias, risk_profile = r
         live_open(od, sc, sg, px, atr, regime, bias, sym, risk_profile)
 
+def _try_entry(syms, slots) -> bool:
+    if SPAM_ENTRY_MODE:
+        r = pick_best_entry(syms)
+        if not r:
+            return False
+        _open_from_results([r], slots)
+        return True
+    scan_list = get_scan_candidates(syms)
+    if not scan_list:
+        return False
+    _open_from_results(scan_batch(scan_list), slots)
+    return True
+
 def t_slot_filler(syms):
     while True:
         try:
@@ -1518,11 +1576,8 @@ def t_slot_filler(syms):
             if slots <= 0 or ks_check()[0] or weekly_target_check()[0]:
                 time.sleep(SLOT_FILL_INT); continue
 
-            scan_list = get_scan_candidates(syms)
-            if not scan_list:
+            if not _try_entry(syms, slots):
                 time.sleep(max(SLOT_FILL_INT, 1.0)); continue
-
-            _open_from_results(scan_batch(scan_list), slots)
         except Exception as e:
             _log_err("t_slot_filler", e)
         time.sleep(SLOT_FILL_INT)
@@ -1535,9 +1590,7 @@ def t_rescan(syms):
             slots = MAX_POSITIONS - len(live_positions)
             if slots <= 0 or ks_check()[0] or weekly_target_check()[0]: continue
 
-            scan_list = get_scan_candidates(syms)
-            if scan_list:
-                _open_from_results(scan_batch(scan_list), slots)
+            _try_entry(syms, slots)
         except queue.Empty:
             pass
         except Exception as e:
