@@ -967,6 +967,24 @@ def pick_best_entry(syms: List[str]):
     _strong_long, _strong_short = set(lp), set(sp)
     tk = tickers_all()
     cands = [(s, "LONG", tk[s]["pct"]) for s in lp if s in tk] + [(s, "SHORT", -tk[s]["pct"]) for s in sp if s in tk]
+    forced = _inverted_forced_side if (is_logic_inverted and _inverted_forced_side) else None
+    if forced:
+        # INVERTED: arah terkunci -> hanya koin yang kuat di arah itu (SHORT = kuat turun, LONG = kuat naik)
+        cands = [c for c in cands if c[1] == forced]
+        if not cands:
+            # tidak ada yang lolos ambang: pakai koin yang paling condong ke arah itu supaya tetap entry
+            for s_ in syms:
+                d = tk.get(s_)
+                if not d or d.get("vol", 0.0) < MIN_QUOTE_VOL_USDT:
+                    continue
+                hi, lo, last = d.get("high", 0.0), d.get("low", 0.0), d.get("last", 0.0)
+                if hi <= lo or last <= 0:
+                    continue
+                pos_r, pct = (last - lo) / (hi - lo), d.get("pct", 0.0)
+                if forced == "LONG" and pct > 0 and pos_r >= 0.5:
+                    cands.append((s_, "LONG", pct))
+                elif forced == "SHORT" and pct < 0 and pos_r <= 0.5:
+                    cands.append((s_, "SHORT", -pct))
     cands.sort(key=lambda x: x[2], reverse=True)
     now = time.time()
     with _lock:
@@ -1427,17 +1445,17 @@ def scan_one(sym):
         if orig_direction is None or orig_direction not in ("LONG", "SHORT"):
             return None
 
-        # FILTER 0b: arah sinyal harus sama dengan sisi kekuatan koin
-        # (sinyal LONG hanya di koin kuat-naik, sinyal SHORT hanya di koin kuat-turun)
-        if (orig_direction == "LONG" and sym not in _strong_long) or (orig_direction == "SHORT" and sym not in _strong_short):
-            _stats["weak_side_veto"] += 1
-            return None
-
         # Saat INVERTED arah eksekusi sudah dikunci (_inverted_forced_side).
         if is_logic_inverted and _inverted_forced_side:
             execution_side = _inverted_forced_side
         else:
             execution_side = orig_direction
+
+        # FILTER 0b: koin harus kuat di sisi ARAH EKSEKUSI
+        # (eksekusi LONG hanya di koin kuat-naik, eksekusi SHORT hanya di koin kuat-turun)
+        if (execution_side == "LONG" and sym not in _strong_long) or (execution_side == "SHORT" and sym not in _strong_short):
+            _stats["weak_side_veto"] += 1
+            return None
 
         # FILTER 2: DIRECTIONAL SAME-SIDE LOSS GUARD
         if _last_failed_execution_side is not None and execution_side == _last_failed_execution_side:
