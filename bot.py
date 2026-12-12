@@ -195,7 +195,7 @@ LIVE_CANDLE_UPDATE = True            # True = candle berjalan ikut di-update (si
 KLINE_LIVE_UPD_SEC = 5.0             # minimal jeda update candle berjalan per simbol (detik)
 LEARN_ONLY_ORIG_SIDE = True          # True = learning hanya dicatat kalau arah eksekusi = arah sinyal
 
-COIN_COOLDOWN_SEC = 900              # 15 menit cooldown setelah exit per koin
+COIN_COOLDOWN_SEC = 0                # v24.2: cooldown koin dimatikan (spam nonstop). Isi 900 untuk 15 menit
 
 # ── TARGET MINGGUAN (NAIK OTOMATIS MENGIKUTI MARGIN) ───────────────────────
 BASE_MARGIN_USDT        = 3.0
@@ -1010,22 +1010,18 @@ def pick_best_entry(syms: List[str]):
                 elif forced == "SHORT" and pct < 0 and pos_r <= 0.5:
                     cands.append((s_, "SHORT", -pct))
     cands.sort(key=lambda x: x[2], reverse=True)
-    now = time.time()
-    with _lock:
-        busy = set(live_positions.keys())
-    for sym, side, _ in cands:
-        if sym in busy or now < _coin_cooldown.get(sym, 0):
-            continue
+
+    def _build(sym, side):
         df = ohlcv(sym, Client.KLINE_INTERVAL_5MINUTE, 100)
         if df is None or len(df) < 55:
-            continue
+            return None
         df_ta = run_ta(df.copy())
         atr_val = df_ta["atr"].iloc[-2]
         if np.isnan(atr_val) or atr_val <= 0:
-            continue
+            return None
         px_live = price_live(sym)
         if px_live <= 0:
-            continue
+            return None
         try:
             regime, _, bias = MarketRegime.detect(df_ta)
             score, sigs = scorer._score_long(df_ta, sym) if side == "LONG" else scorer._score_short(df_ta, sym)
@@ -1033,7 +1029,44 @@ def pick_best_entry(syms: List[str]):
             regime, bias, score, sigs = "UNKNOWN", 0.0, 0, []
         risk_profile = DynamicRiskManager.calculate_levels(px_live, side, atr_val)
         return (sym, side, score, sigs, px_live, atr_val, regime, bias, risk_profile)
-    return None
+
+    def _try(cand_list, respect_cooldown):
+        now_ = time.time()
+        with _lock:
+            busy_ = set(live_positions.keys())
+        for sym, side, _ in cand_list:
+            if sym in busy_:
+                continue
+            if respect_cooldown and now_ < _coin_cooldown.get(sym, 0):
+                continue
+            r = _build(sym, side)
+            if r:
+                return r
+        return None
+
+    # Tahap 1: koin kuat (lolos ambang), hormati cooldown
+    r = _try(cands, True)
+    if r:
+        return r
+
+    # Tahap 2 (SPAM NONSTOP): ambang dilepas, urut dari koin yang paling bergerak 24 jam.
+    # Arah = arah terkunci (INVERTED) atau mengikuti tanda perubahan 24 jam.
+    loose = []
+    for s_ in syms:
+        d = tk.get(s_)
+        if not d or d.get("vol", 0.0) < MIN_QUOTE_VOL_USDT:
+            continue
+        pct = d.get("pct", 0.0)
+        side_ = forced if forced else ("LONG" if pct >= 0 else "SHORT")
+        strength = pct if side_ == "LONG" else -pct
+        loose.append((s_, side_, strength))
+    loose.sort(key=lambda x: x[2], reverse=True)
+    r = _try(loose, True)
+    if r:
+        return r
+
+    # Tahap 3: semua koin masih cooldown -> abaikan cooldown supaya entry tidak pernah berhenti
+    return _try(loose, False)
 
 # ═══════════════════════════════════════════════════════════════════════════
 #  INDIKATOR & KLINE
