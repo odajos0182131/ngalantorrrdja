@@ -151,6 +151,11 @@ SPAM_ENTRY_MODE = True
 # Warm-up profit -> mode NORMAL | Warm-up loss -> mode INVERTED.
 PAPER_START_ENABLED = True
 
+# True = ENTRY KEBALIKAN: setiap sinyal/koin kuat dieksekusi di arah SEBALIKNYA (kuat naik -> SHORT, kuat turun -> LONG).
+#        Mode NORMAL/INVERTED yang berganti tiap loss dimatikan (tidak dipakai) supaya arah tidak dibalik dua kali.
+# False = perilaku sebelumnya.
+REVERSE_ENTRY = True
+
 # Strict Volume & Sideway Filters
 MIN_VOLUME_RATIO = 0.85
 MIN_ADX_TREND    = 20.0
@@ -187,7 +192,7 @@ EXCLUDE_SYMBOLS    = {"USDCUSDT", "BUSDUSDT", "TUSDUSDT", "FDUSDUSDT", "USDPUSDT
 FEE_RATE    = 0.0004                 # taker fee per sisi (0.04%) -> cek tier akun, VIP0 biasanya 0.05%
 FEE_RT_PCT  = FEE_RATE * 2           # fee masuk + keluar = 0.08% dari notional
 
-TP_FEE_MULT_GROSS = 2.0              # TP (gross) = 2x fee bolak-balik (0.8+0.8=1.6U) -> profit bersih = 1x fee
+TP_FEE_MULT_GROSS = 1.5              # TP (gross) = 1.5x fee bolak-balik (fee 0.8U -> TP 1.2U gross, bersih +0.4U) = 0.12% harga. Harus > 1.0x supaya bersih positif
 SL_FEE_MULT       = 0.25             # SL (gross) = 0.25x fee bolak-balik (minus dikit) -> langsung cut, loss bersih = (0.25+1)x fee
 
 PAPER_SLIPPAGE_PCT = 0.0003          # slippage paper saat SL kena (0.03%), 0 = nonaktif
@@ -1284,33 +1289,39 @@ def _paper_close(sym, pos, reason, price=None):
 
     _coin_cooldown[sym] = close_ts + COIN_COOLDOWN_SEC
 
-    if warmup:
-        if not won:
-            _last_failed_execution_side = side
-            is_logic_inverted = True
-            _inverted_forced_side = "LONG" if side == "SHORT" else "SHORT"
+    if REVERSE_ENTRY:
+        # Mode entry kebalikan: tidak ada pergantian NORMAL/INVERTED. Warm-up cukup ditandai selesai.
+        if warmup:
             _paper_phase = False
-            print(f"  🔄 [WARM-UP LOSS] Paper {side} LOSS ({pnl:+.4f}U)! Warm-up selesai — trade berikutnya TERCATAT di mode INVERTED, KUNCI arah ke: {_inverted_forced_side}")
-        else:
-            _last_failed_execution_side = None
-            _paper_phase = False
-            print(f"  ✅ [WARM-UP PROFIT] Paper {side} PROFIT ({pnl:+.4f}U)! Warm-up selesai — trade berikutnya TERCATAT di mode NORMAL.")
+            print(f"  ✅ [WARM-UP SELESAI] Paper {side} {pnl:+.4f}U — trade berikutnya TERCATAT (mode REVERSE).")
     else:
-        if not won:
-            _last_failed_execution_side = side
-            if not is_logic_inverted:
+        if warmup:
+            if not won:
+                _last_failed_execution_side = side
                 is_logic_inverted = True
                 _inverted_forced_side = "LONG" if side == "SHORT" else "SHORT"
-                print(f"  🔄 [MODE CHANGE] Paper NORMAL {side} LOSS ({pnl:+.4f}U)! Pindah ke INVERTED — KUNCI arah eksekusi ke: {_inverted_forced_side}")
+                _paper_phase = False
+                print(f"  🔄 [WARM-UP LOSS] Paper {side} LOSS ({pnl:+.4f}U)! Warm-up selesai — trade berikutnya TERCATAT di mode INVERTED, KUNCI arah ke: {_inverted_forced_side}")
             else:
-                is_logic_inverted = False
-                _inverted_forced_side = None
-                print(f"  🔄 [MODE CHANGE] Paper INVERTED {side} LOSS ({pnl:+.4f}U)! Pindah ke NORMAL — Arah Bebas Sesuai Sinyal.")
+                _last_failed_execution_side = None
+                _paper_phase = False
+                print(f"  ✅ [WARM-UP PROFIT] Paper {side} PROFIT ({pnl:+.4f}U)! Warm-up selesai — trade berikutnya TERCATAT di mode NORMAL.")
         else:
-            _last_failed_execution_side = None
-            current_mode = "INVERTED" if is_logic_inverted else "NORMAL"
-            forced_str = f" (Locked:{_inverted_forced_side})" if _inverted_forced_side else ""
-            print(f"  ✅ [LOGIC STABLE] Paper {side} PROFIT ({pnl:+.4f}U)! Mode Tetap: {current_mode}{forced_str}")
+            if not won:
+                _last_failed_execution_side = side
+                if not is_logic_inverted:
+                    is_logic_inverted = True
+                    _inverted_forced_side = "LONG" if side == "SHORT" else "SHORT"
+                    print(f"  🔄 [MODE CHANGE] Paper NORMAL {side} LOSS ({pnl:+.4f}U)! Pindah ke INVERTED — KUNCI arah eksekusi ke: {_inverted_forced_side}")
+                else:
+                    is_logic_inverted = False
+                    _inverted_forced_side = None
+                    print(f"  🔄 [MODE CHANGE] Paper INVERTED {side} LOSS ({pnl:+.4f}U)! Pindah ke NORMAL — Arah Bebas Sesuai Sinyal.")
+            else:
+                _last_failed_execution_side = None
+                current_mode = "INVERTED" if is_logic_inverted else "NORMAL"
+                forced_str = f" (Locked:{_inverted_forced_side})" if _inverted_forced_side else ""
+                print(f"  ✅ [LOGIC STABLE] Paper {side} PROFIT ({pnl:+.4f}U)! Mode Tetap: {current_mode}{forced_str}")
 
     # Slot dilepas SETELAH mode ter-flip & cooldown terpasang
     with _lock:
@@ -1383,7 +1394,10 @@ def live_open(orig_direction, score, sigs, price, atr, regime, bias, sym, risk_p
         return
 
     # execution_side & entry_mode ditentukan BERSAMAAN dari state mode yang sama (snapshot)
-    if is_logic_inverted and _inverted_forced_side:
+    if REVERSE_ENTRY:
+        execution_side = "SHORT" if orig_direction == "LONG" else "LONG"
+        entry_mode = "REVERSE"
+    elif is_logic_inverted and _inverted_forced_side:
         execution_side = _inverted_forced_side
         entry_mode = "INVERTED"
     else:
