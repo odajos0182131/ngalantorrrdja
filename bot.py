@@ -199,7 +199,7 @@ FEE_COMPENSATION  = True     # True = PnL NET (setelah fee) yang kena target TP/
 COIN_COOLDOWN_SEC = 900    # 15 menit cooldown setelah exit per koin
 
 # ── LOSS TIME LIMIT (v23.4) ────────────────────────────────────────────────
-MAX_LOSS_HOLD_SECONDS = 1800 
+MAX_LOSS_HOLD_SECONDS = 900
 
 # ── TRAILING STOP BERTAHAP (v23.9.2) ───────────────────────────────────────
 #   35% TP -> SL ke +15% | 60% TP -> SL ke +30% | 90% TP -> SL ke +50%
