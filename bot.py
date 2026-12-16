@@ -245,8 +245,8 @@ BTC_WINDOW_SEC       = 8.0
 BTC_BREAKER_COOLDOWN = 120.0
 
 # Kill Switch (v23.8): 3 loss beruntun (yang tercatat) -> ban 3 jam, lalu kembali ke warm-up dulu
-CONSEC_MAX   = 3
-CONSEC_PAUSE = 3 * 3600   # 3 jam
+CONSEC_MAX   = 2
+CONSEC_PAUSE = 2 * 3600   
 
 LEARNING_WINDOW       = 200
 MIN_TRADES_FOR_WEIGHT = 20
